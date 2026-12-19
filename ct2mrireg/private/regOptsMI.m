@@ -6,6 +6,9 @@ CFn_opts.win_width = opts.parzen_width;
 CFn_opts.nthreads = opts.nthreads;
 CFn_opts.log_lookup = opts.log_lookup;
 CFn_opts.log_thresh = opts.log_thresh;
+if isfield(opts, 'subsample')
+   CFn_opts.subsample = opts.subsample;
+end
 
 if opts.log_lookup
    load('log_lookup.mat');

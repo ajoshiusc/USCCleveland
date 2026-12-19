@@ -7,6 +7,9 @@ defaultoptions = struct(...
    'dof', 6, ... 1/2/3/6/12
    'axis_translation', [], ...
    'x_scale', [], ...
+   'rot_min', 1, ... smallest rotation unit (degrees)
+   'rot_scale', 1, ... at 8 mm resolution rotations are optimized in units of rot_scale degrees; the unit
+   ...                 shrinks linearly with resolution (never below 1 degree). Balances rotation vs translation steps.
    'similarity', '', ... 'cr', 'sd', 'mi', 'INVERSION', 'BDP'
    'verbose', true, ...
    'step_size', [], ... step size for optimization
@@ -14,12 +17,16 @@ defaultoptions = struct(...
    'centralgrad', true, ... if to use central gradient while computing numerical gradients
    'mask_op', 'and', ... Error mask: and / or of indivdual masks
    'apodize_cost', true, ...
-   'max_func_evals', 600, ... max # of func evals at each scale/resolution
+   'max_func_evals', 250, ... max # of gradient iterations at each scale/resolution
    'x_init', [], ... initial estimate of x
    'init_method', 'search', ... none/search/mask -- method of finding initial estimate of x
    'search_range', [60 60 60], ... in degrees, defaults to -60 to 60
    'search_delta', [15 15 15],... search step in degrees
    'search_imres', 5, ... approx isotropic image resolution in mm for search
+   'search_trans', {{}}, ... {tx, ty, tz} translation offsets (mm) searched jointly with rotations
+   'n_starts', 1, ... number of best search candidates refined at coarse scales; best one is refined fully
+   'scale_res', [10 8 6 4 2.5], ... multi-resolution schedule in mm (im_res is appended if finer)
+   'resize_scale', [0.4 0.4 0.5 0.8 1], ... image resize factors for scale_res
    'CFn_opts', [], ... structure of cost function options
    'nthreads', 6 ...
    );
@@ -175,35 +182,83 @@ if ~strcmpi(opts.init_method, 'none')
          mask_static_small = mask_static;
       end
       
-      % param for search grid
+      % param for search grid (rotations in degrees, translations in mm)
       th_x = 0:opts.search_delta(1):opts.search_range(1);
       th_x = [-1*th_x(end:-1:2) th_x];      
       th_y = 0:opts.search_delta(2):opts.search_range(2);
       th_y = [-1*th_y(end:-1:2) th_y];      
       th_z = 0:opts.search_delta(3):opts.search_range(3);
       th_z = [-1*th_z(end:-1:2) th_z];      
-      [th_x, th_y, th_z] = ndgrid(th_x, th_y, th_z);
-      
-      par_search = zeros(6, numel(th_x));
-      par_search(4:6, :) = [th_x(:) th_y(:) th_z(:)]'; % only rotation, centroid should already be matched
+      if iscell(opts.search_trans) && numel(opts.search_trans)==3
+         t_x = opts.search_trans{1}; t_y = opts.search_trans{2}; t_z = opts.search_trans{3};
+      else
+         t_x = 0; t_y = 0; t_z = 0;
+      end
+      if fwhm>1
+         vox_search = im_res/rs_factor; % mm per voxel of search image
+      else
+         vox_search = im_res;
+      end
       
       % apodise cost
       sm_stat_img = sm_stat_img .* imgaussian(double(mask_static_small), 1.2);
       sm_mov_img = sm_mov_img .* imgaussian(double(mask_moving_small), 1.2);
-      
-      % search min cost
       err_msk = true(size(sm_mov_img)); % full volume similarity
-      err = zeros(numel(th_x), 1);
-      for k = 1:numel(th_x)
-         M = par2M(x(1:6) + par_search(:,k), [1 1 1 1 1 1]');
-         Imoved = affine_transform_3dvol_double(sm_mov_img, M, 1, opts.nthreads);
-         err(k) = error_affine_reg(Imoved, sm_stat_img, err_msk, opts.similarity, opts.CFn_opts);
+      cost_fn = @(p) error_affine_reg(affine_transform_3dvol_double(sm_mov_img, ...
+         par2M(x(1:6) + p, [1 1 1 1 1 1]'), 1, opts.nthreads), sm_stat_img, err_msk, opts.similarity, opts.CFn_opts);
+      
+      % stage 1: rotations only (translation from centroid matching)
+      [th_x, th_y, th_z] = ndgrid(th_x, th_y, th_z);
+      par_rot = zeros(6, numel(th_x));
+      par_rot(4:6, :) = [th_x(:) th_y(:) th_z(:)]';
+      err_rot = zeros(size(par_rot, 2), 1);
+      for k = 1:size(par_rot, 2)
+         err_rot(k) = cost_fn(par_rot(:,k));
       end
-      [~, ind] = min(err);
-      x(1:6) = x(1:6) + par_search(:,ind);
+      
+      % stage 2: translations around the best few rotations
+      [~, ord] = sort(err_rot, 'ascend');
+      n_rot2 = min(numel(ord), max(5, opts.n_starts));
+      [t_x, t_y, t_z] = ndgrid(t_x, t_y, t_z);
+      tr = [t_x(:) t_y(:) t_z(:)]'/vox_search; % in search-image voxels
+      par_search = zeros(6, n_rot2*size(tr, 2));
+      for r = 1:n_rot2
+         cols = (r-1)*size(tr, 2) + (1:size(tr, 2));
+         par_search(1:3, cols) = tr;
+         par_search(4:6, cols) = repmat(par_rot(4:6, ord(r)), 1, size(tr, 2));
+      end
+      err = zeros(size(par_search, 2), 1);
+      for k = 1:size(par_search, 2)
+         if all(par_search(1:3, k) == 0)
+            err(k) = err_rot(ord(ceil(k/size(tr, 2))));
+         else
+            err(k) = cost_fn(par_search(:,k));
+         end
+      end
+      
+      % keep best n_starts candidates that are distinct (>= one search step apart)
+      [~, ord] = sort(err, 'ascend');
+      t_mm = par_search(1:3,:)*vox_search;
+      sel = ord(1);
+      for k = ord(2:end)'
+         if numel(sel) >= opts.n_starts, break; end
+         d_rot = max(abs(par_search(4:6, sel) - par_search(4:6, k)) ./ opts.search_delta(:), [], 1);
+         d_tr = max(abs(t_mm(:, sel) - t_mm(:, k)), [], 1) / 10;
+         if all(max(d_rot, d_tr) >= 1)
+            sel(end+1) = k; %#ok<AGROW>
+         end
+      end
+      x_starts = repmat(x(1:6), 1, numel(sel));
+      x_starts(4:6, :) = x_starts(4:6, :) + par_search(4:6, sel);
+      x_starts(1:3, :) = x_starts(1:3, :) + t_mm(:, sel)/im_res; % to registration-resolution voxels
+      x = x_starts(:, 1);
+      if opts.verbose
+         disp('Search candidates (tx ty tz [mm], rx ry rz [deg], cost):');
+         disp([t_mm(:, sel); par_search(4:6, sel); err(sel)']');
+      end
       
       clear Imoved sm_stat_img sm_mov_img mask_moving_small mask_static_small ...
-         th_x th_y th_z err err_msk par_search M      
+         th_x th_y th_z t_x t_y t_z err err_msk par_search M      
       
    else % mask based init
       fprintf('\nMask-based initialization... '); drawnow;
@@ -262,7 +317,7 @@ optim_opts = struct( ...
    'GradObj','on', ...
    'Display','off', ...
    'MaxFunEvals', opts.max_func_evals, ...
-   'TolX', 1e-4, ...
+   'TolX', 5e-3, ... % voxels/degrees; far below registration accuracy
    'TolFun', 1e-14, ...
    'backtrack_c', 1e-5, ...
    'step_size', opts.step_size, ...
@@ -281,8 +336,12 @@ reg_options = struct( ...
    'nthreads', opts.nthreads ...
    );
 
-scale_res    = [10   8    6    4    2.5  im_res]; % in mm
-resize_scale = [0.4  0.4  0.5  0.8  1      1   ];
+scale_res    = opts.scale_res(:)'; % in mm
+resize_scale = opts.resize_scale(:)';
+if scale_res(end) > im_res % finish at registration resolution (default schedule)
+   scale_res(end+1) = im_res;
+   resize_scale(end+1) = 1;
+end
 sgma = scale_res./(im_res*sqrt(8*log(2)));
 
 % % remove finer resolution registration than im_res, saves time!
@@ -302,51 +361,29 @@ sgma = scale_res./(im_res*sqrt(8*log(2)));
 % sgma = sgma(tmp_msk);
 
 
-for irf=1:length(resize_scale)
-   fprintf('\nScale %d of %d running...', irf, length(resize_scale))
-   if length(x)<3
-      x = x*resize_scale(irf);
-   else
-      x(1:3) = x(1:3)*resize_scale(irf);
-   end
-   
-   % resample image
-   sg = sgma(irf);
-   mask_moving_small = my_imresize3d(mask_moving, resize_scale(irf), [], 'linear');
-   mask_static_small = my_imresize3d(mask_static, resize_scale(irf), [], 'linear');
-   Imoving_small = my_imresize3d(imgaussian(Imoving, sg), resize_scale(irf), [],'linear');
-   Istatic_small = my_imresize3d(imgaussian(Istatic_a, sg), resize_scale(irf), [],'linear');
-      
-   if (strcmpi(opts.similarity, 'inversion') || strcmpi(opts.similarity, 'bdp')) ...
-         && opts.CFn_opts.hybrid_mask_op
-      if scale_res(irf)>6
-         reg_options.mask_op = 'or';
-      else
-         reg_options.mask_op = 'and';
-      end
-   end
-   
-   if opts.apodize_cost
-      Imoving_small = Imoving_small .* imgaussian(double(mask_moving_small), 1.2);
-      Istatic_small = Istatic_small .* imgaussian(double(mask_static_small), 1.2);
-   end
-
-   if opts.verbose
-      txt = sprintf('\n\nResize scale = %f, Step size = %f, Res = %f', resize_scale(irf), ...
-         optim_opts.step_size, scale_res(irf));
-      disp(txt);
-   end
-
-   x = gradient_descent_backtrack(@(x) ...
-      error_grad_affine_reg(x, scale, Imoving_small, Istatic_small, ...
-      mask_moving_small, mask_static_small, reg_options), x, optim_opts);     
-   
-   if length(x)<3
-      x = x/resize_scale(irf);
-   else
-      x(1:3) = x(1:3)/resize_scale(irf);
-   end   
+if ~exist('x_starts', 'var')
+   x_starts = x;
 end
+
+% Coarse scales for every start; the start with the lowest cost at the last coarse scale is then
+% refined at the fine scales.
+n_coarse = find(scale_res >= 4, 1, 'last');
+if size(x_starts, 2) == 1 || isempty(n_coarse)
+   n_coarse = 0;
+end
+best_cost = inf;
+for is = 1:size(x_starts, 2)
+   [x_is, cost_is] = multiscale_refine(x_starts(:, is), 1:n_coarse, resize_scale, sgma, scale_res, ...
+      mask_moving, mask_static, Imoving, Istatic_a, scale, reg_options, optim_opts, opts);
+   if opts.verbose
+      fprintf('\nStart %d: x = [%s], cost = %g', is, num2str(x_is(:)', '%.2f '), cost_is);
+   end
+   if cost_is < best_cost
+      best_cost = cost_is; x = x_is;
+   end
+end
+x = multiscale_refine(x, (n_coarse+1):length(resize_scale), resize_scale, sgma, scale_res, ...
+   mask_moving, mask_static, Imoving, Istatic_a, scale, reg_options, optim_opts, opts);
 
 %% BDP mode: Refine with MI based measure
 
@@ -544,7 +581,10 @@ function [err, log_histV, log_histU, log_histVU, MI_num, MI_den] = my_normalized
 %   err = -1 * (H(V) + H(U)) / H(V,U)
 %
 
-% Remove unmasked pixels
+% Remove unmasked pixels; optional fixed checkerboard subsampling (deterministic, halves the cost)
+if isfield(opts, 'subsample') && opts.subsample
+   Mask = Mask & checkerboard_mask(size(Mask));
+end
 Vm = V(Mask);
 Um = U(Mask);
 
@@ -670,3 +710,72 @@ end
 
 
 
+
+
+function [x, cost] = multiscale_refine(x, scales, resize_scale, sgma, scale_res, mask_moving, mask_static, ...
+   Imoving, Istatic_a, scale, reg_options, optim_opts, opts)
+% Gradient-descent refinement over the given scales; cost is evaluated at the last scale.
+cost = inf;
+for irf = scales
+   fprintf('\nScale %d of %d running...', irf, length(resize_scale))
+   if length(x)<3
+      x = x*resize_scale(irf);
+   else
+      x(1:3) = x(1:3)*resize_scale(irf);
+   end
+   
+   sg = sgma(irf);
+   mask_moving_small = my_imresize3d(mask_moving, resize_scale(irf), [], 'linear');
+   mask_static_small = my_imresize3d(mask_static, resize_scale(irf), [], 'linear');
+   Imoving_small = my_imresize3d(imgaussian(Imoving, sg), resize_scale(irf), [],'linear');
+   Istatic_small = my_imresize3d(imgaussian(Istatic_a, sg), resize_scale(irf), [],'linear');
+   
+   if (strcmpi(opts.similarity, 'inversion') || strcmpi(opts.similarity, 'bdp')) ...
+         && opts.CFn_opts.hybrid_mask_op
+      if scale_res(irf)>6
+         reg_options.mask_op = 'or';
+      else
+         reg_options.mask_op = 'and';
+      end
+   end
+   
+   if opts.apodize_cost
+      Imoving_small = Imoving_small .* imgaussian(double(mask_moving_small), 1.2);
+      Istatic_small = Istatic_small .* imgaussian(double(mask_static_small), 1.2);
+   end
+   
+   sc = scale; u = 1;
+   if numel(x) == 6
+      u = max(opts.rot_min, opts.rot_scale * scale_res(irf) / 8);
+      sc(4:6) = scale(4:6) * u;
+      x(4:6) = x(4:6) / u;
+   end
+   fn = @(x) error_grad_affine_reg(x, sc, Imoving_small, Istatic_small, ...
+      mask_moving_small, mask_static_small, reg_options);
+   x = gradient_descent_backtrack(fn, x, optim_opts);
+   if irf == scales(end)
+      cost = fn(x);
+   end
+   if numel(x) == 6
+      x(4:6) = x(4:6) * u;
+   end
+   
+   if length(x)<3
+      x = x/resize_scale(irf);
+   else
+      x(1:3) = x(1:3)/resize_scale(irf);
+   end
+end
+end
+
+
+function cb = checkerboard_mask(sz)
+% Cached 3D checkerboard (every other voxel) for a given volume size
+persistent cache_sz cache_cb
+if isequal(cache_sz, sz)
+   cb = cache_cb; return;
+end
+[i, j, k] = ndgrid(1:sz(1), 1:sz(2), 1:sz(3));
+cb = mod(i + j + k, 2) == 0;
+cache_sz = sz; cache_cb = cb;
+end

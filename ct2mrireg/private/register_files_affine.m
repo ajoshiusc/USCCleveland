@@ -51,6 +51,17 @@ defaultoptions = struct( ...
    'non_uniformity_correction', false, ... Makes sense only if images are corsely-pre-registered
    'init_opts', struct('init_method', 'search', 'search_range',[60 60 60], ...
                        'search_delta',[15 15 15], 'search_imres',5), ...
+   'centroid_top_mm', [], ... when set, initial centroids use only the top <centroid_top_mm> mm of each mask (world z)
+   'output_grid', [], ... file defining output grid; default static_filename
+   'output_moving', [], ... file resampled to produce the output (same world space as moving_filename); default moving_filename
+   'scale_res', [], ... multi-resolution schedule (mm), passed to register_volumes_affine
+   'resize_scale', [], ... image resize factors for scale_res
+   'max_iter', [], ... max gradient iterations per scale
+   'subsample', false, ... evaluate MI on a fixed checkerboard (half of the voxels)
+   'centralgrad', true, ... central (true) or forward (false) finite-difference gradients
+   'rot_scale', 1, ... rotation units (degrees) per optimizer unit at 8 mm
+   'rot_min', 1, ... smallest rotation unit (degrees)
+   'write_output', true, ... when false, only the transform is computed/returned (no output volume)
    'verbose', false,  ... Show optimization/processing details
    'debug', false  ... plot additional images etc. for debugging; independent from verbose
    );
@@ -125,11 +136,11 @@ workDir = tempname();
 mkdir(workDir);
 
 % define variables
-workDir_static_file = fullfile(workDir, 'static_file.nii.gz');
-workDir_static_mask = fullfile(workDir, 'static_mask.nii.gz');
-workDir_moving_mask = fullfile(workDir, 'moving_mask.nii.gz');
-workDir_mov_file_moved = fullfile(workDir, 'moving_file_moved.nii.gz');
-workDir_mov_mask_moved = fullfile(workDir, 'moving_mask_moved.nii.gz');
+workDir_static_file = fullfile(workDir, 'static_file.nii');
+workDir_static_mask = fullfile(workDir, 'static_mask.nii');
+workDir_moving_mask = fullfile(workDir, 'moving_mask.nii');
+workDir_mov_file_moved = fullfile(workDir, 'moving_file_moved.nii');
+workDir_mov_mask_moved = fullfile(workDir, 'moving_mask_moved.nii');
 
 png_centroid_fix = [remove_extension(output_filename) '.approx_align'];
 png_out = [remove_extension(output_filename) '.output'];
@@ -144,7 +155,7 @@ if ndims(mov_nii.img)==4
    mov_nii.hdr.dime.dim(1) = 3;
    mov_nii.hdr.dime.dim(5) = 1;
    mov_nii.img = squeeze(mov_nii.img(:,:,:,1));
-   moving_filename_3D = save_untouch_nii_gz(mov_nii, fullfile(workDir, 'moving_file_3D.nii.gz'));
+   moving_filename_3D = save_untouch_nii_gz(mov_nii, fullfile(workDir, 'moving_file_3D.nii'));
    fprintf('\nFound 4D moving volume: %s\nBDP will use first volume for registration.\n', escape_filename(moving_filename));
 elseif ndims(mov_nii.img)>4
    error('Unsupported dimension')
@@ -156,7 +167,7 @@ if ndims(static_nii.img)==4
    static_nii.hdr.dime.dim(1) = 3;
    static_nii.hdr.dime.dim(5) = 1;
    static_nii.img = squeeze(static_nii.img(:,:,:,1));
-   static_filename_3D = save_untouch_nii_gz(static_nii, fullfile(workDir, 'static_file_3D.nii.gz'));
+   static_filename_3D = save_untouch_nii_gz(static_nii, fullfile(workDir, 'static_file_3D.nii'));
    fprintf('\nFound 4D static volume: %s\nBDP will use first volume for registration.\n', escape_filename(static_filename));  
 elseif ndims(static_nii.img)>4
    error('Unsupported dimension')
@@ -281,6 +292,10 @@ if ~strcmpi(opts.init_opts.init_method, 'none')
    zm = zm(dm>0);
    % Im = double(mov_nii.img(dm>0));
    % cm = (([xm(:) ym(:) zm(:)]'*Im(:))./sum(Im(:))); % centroid of image 
+   if ~isempty(opts.centroid_top_mm)
+      sel = zm >= (prctile(zm, 99.5) - opts.centroid_top_mm);
+      xm = xm(sel); ym = ym(sel); zm = zm(sel);
+   end
    cm = [mean(xm(:));  mean(ym(:));  mean(zm(:))]; % centroid of mask
    
    xs = xs(ds>0);
@@ -288,6 +303,10 @@ if ~strcmpi(opts.init_opts.init_method, 'none')
    zs = zs(ds>0);
    % Is = double(static_nii.img(ds>0));
    % cs = (([xs(:) ys(:) zs(:)]'*Is(:))./sum(Is(:))); % centroid of image 
+   if ~isempty(opts.centroid_top_mm)
+      sel = zs >= (prctile(zs, 99.5) - opts.centroid_top_mm);
+      xs = xs(sel); ys = ys(sel); zs = zs(sel);
+   end
    cs = [mean(xs(:));  mean(ys(:));  mean(zs(:))]; % centroid of mask 
       
    if opts.dof<3
@@ -403,10 +422,15 @@ reg_opt.verbose = opts.verbose;
 reg_opt.step_size = opts.step_size;
 reg_opt.nthreads = opts.nthreads;
 reg_opt.mask_op = opts.mask_op;
+reg_opt.centralgrad = opts.centralgrad;
+reg_opt.rot_scale = opts.rot_scale;
+reg_opt.rot_min = opts.rot_min;
+if ~isempty(opts.scale_res), reg_opt.scale_res = opts.scale_res; reg_opt.resize_scale = opts.resize_scale; end
+if ~isempty(opts.max_iter), reg_opt.max_func_evals = opts.max_iter; end
 
 reg_opt.init_method = opts.init_opts.init_method;
 if ~strcmpi(reg_opt.init_method, 'none')
-   flds = {'search_range', 'search_delta', 'search_imres'};
+   flds = {'search_range', 'search_delta', 'search_imres', 'search_trans', 'n_starts'};
    for k = 1:length(flds)
       if isfield(opts.init_opts, flds{k})
          reg_opt.(flds{k}) = opts.init_opts.(flds{k});
@@ -478,8 +502,19 @@ origin = ref_loc;
 save([remove_extension(output_filename) '.rigid_registration_result.mat'], ...
    'M_world', 'origin', 'moving_filename', 'static_filename');
 
-affine_transform_nii(moving_filename, inv(M_world), ref_loc, [remove_extension(output_filename) '.headr_transform.nii.gz']);
-interp3_nii([remove_extension(output_filename) '.headr_transform.nii.gz'], static_filename_3D, output_filename, 'linear');
+if ~opts.write_output
+   fprintf('\n');
+   rmdir(workDir, 's');
+   return;
+end
+if isempty(opts.output_moving)
+   opts.output_moving = moving_filename;
+end
+affine_transform_nii(opts.output_moving, inv(M_world), ref_loc, [remove_extension(output_filename) '.headr_transform.nii.gz']);
+if isempty(opts.output_grid)
+   opts.output_grid = static_filename_3D;
+end
+interp3_nii([remove_extension(output_filename) '.headr_transform.nii.gz'], opts.output_grid, output_filename, 'linear');
 %interp3_nii([remove_extension(output_filename) '.headr_transform.nii.gz'], moving_filename_3D, output2, 'linear');
 
 % Visualize output file

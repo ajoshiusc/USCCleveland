@@ -48,6 +48,7 @@ function [ savedFileName ] = save_untouch_nii_gz(niiData, fileName, datatype, wo
 % POSSIBILITY OF SUCH DAMAGE.
 %
 
+no_gz = ischar(fileName) && numel(fileName) > 4 && strcmpi(fileName(end-3:end), '.nii');
 if isstruct(niiData)
    
    if (nargin==3) && ischar(datatype)
@@ -76,9 +77,14 @@ if isstruct(niiData)
       niiData.hdr.dime.bitpix = datatype2bitpix(datatype);
    end
    
-   save_untouch_nii_SAVEUNTOUCHNIIGZ(niiData, fullfile(workdir, [fileName '.nii']));
-   fname = gzip(fullfile(workdir, [fileName '.nii']), pathstr);
-   savedFileName = fname{1};
+   if no_gz % plain .nii requested: write it directly, skip (slow) compression
+      savedFileName = fullfile(pathstr, [fileName '.nii']);
+      save_untouch_nii_SAVEUNTOUCHNIIGZ(niiData, savedFileName);
+   else
+      save_untouch_nii_SAVEUNTOUCHNIIGZ(niiData, fullfile(workdir, [fileName '.nii']));
+      fname = gzip(fullfile(workdir, [fileName '.nii']), pathstr);
+      savedFileName = fname{1};
+   end
    
    if exist('temp_folder','var') && (temp_folder == 1)
       rmdir(workdir, 's');

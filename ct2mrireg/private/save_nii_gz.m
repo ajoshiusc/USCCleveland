@@ -16,6 +16,7 @@ function [ savedFileName] = save_nii_gz( niiData, fileName, datatype )
 %               64    Double precision; double or float64; DT_FLOAT64, NIFTI_TYPE_FLOAT64
 %
 
+no_gz = ischar(fileName) && numel(fileName) > 4 && strcmpi(fileName(end-3:end), '.nii');
 if isstruct(niiData)
    
    if isempty(fileName)
@@ -38,6 +39,10 @@ if isstruct(niiData)
    end
    
    save_nii_wrapper(niiData, [fileName '.nii']);
+   if no_gz
+      savedFileName = [fileName '.nii']; % plain .nii requested: skip (slow) compression
+      return;
+   end
    fname = gzip([fileName '.nii']);
    savedFileName = fname{1};
    delete([fileName '.nii'])

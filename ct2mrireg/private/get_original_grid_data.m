@@ -23,7 +23,7 @@ Tvol(1,:)= vol.hdr.hist.srow_x(1:4);
 Tvol(2,:)= vol.hdr.hist.srow_y(1:4);
 Tvol(3,:)= vol.hdr.hist.srow_z(1:4);
 
-if isequal(round(Tvol(1:3,1:3)), zeros(3,3))
+if max(abs(Tvol(1:3,1:3)), [], "all") < 1e-6  % (was round(): rejected rotated 0.5 mm voxels)
    error(['sform seems to a zero matrix in file %s. This is not supported. You can try using '...
       'add_sform.m first, if the file has valid q-form matrix.'], [fileBaseName(vol.fileprefix) '.nii']);
 end
